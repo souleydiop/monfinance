@@ -32,6 +32,14 @@ const {
   isValidDriveBackup,
   isDriveDataNewer,
   pickDriveFileId,
+  classifyDriveError,
+  nextRetryDelay,
+  parseCsvLine,
+  normalizeSens,
+  normalizeDate,
+  parseAmount,
+  csvToRecords,
+  TYPES_BANCAIRE,
 } = require('../assets/utils.js');
 
 describe('migrateCategorie', () => {
@@ -715,5 +723,138 @@ describe('Rythme appris de l\'historique et plan anti-dépassement', () => {
     expect(json).not.toContain('2026-05-10');
     expect(json).not.toContain('"id"');
     expect(json).not.toContain('Alimentation5');             // pas de libellé d'opération
+  });
+});
+
+describe('Synchro Drive : classification des erreurs et nouveaux essais', () => {
+  test('401 → reconnexion requise (auth), pas de nouvel essai automatique', () => {
+    const e = classifyDriveError({ status: 401 });
+    expect(e.kind).toBe('auth');
+    expect(e.label).toBe('Reconnexion requise');
+    expect(e.retryable).toBe(false);
+  });
+  test('403 « quota dépassé » ≠ session expirée : nouvel essai automatique', () => {
+    const e = classifyDriveError({ status: 403, body: { error: { errors: [{ reason: 'userRateLimitExceeded' }] } } });
+    expect(e.kind).toBe('rate');
+    expect(e.retryable).toBe(true);
+  });
+  test('403 « autorisations insuffisantes » → reconnexion', () => {
+    const e = classifyDriveError({ status: 403, body: { error: { errors: [{ reason: 'insufficientPermissions' }] } } });
+    expect(e.kind).toBe('auth');
+  });
+  test('404 → fichier introuvable (auto-réparation), 429 → limite, 5xx → Google indisponible', () => {
+    expect(classifyDriveError({ status: 404 }).kind).toBe('notfound');
+    expect(classifyDriveError({ status: 429 }).kind).toBe('rate');
+    expect(classifyDriveError({ status: 503 }).label).toBe('Google indisponible');
+    expect(classifyDriveError({ status: 503 }).retryable).toBe(true);
+  });
+  test('coupure réseau → « Hors ligne », avec nouvel essai', () => {
+    const e = classifyDriveError({ network: true });
+    expect(e.kind).toBe('network');
+    expect(e.label).toBe('Hors ligne');
+    expect(e.retryable).toBe(true);
+  });
+  test('erreur inconnue → message générique mentionnant le code HTTP', () => {
+    expect(classifyDriveError({ status: 418 }).message).toContain('418');
+  });
+  test('délais de nouvel essai : 30 s, 2 min, 5 min, puis abandon', () => {
+    expect([0, 1, 2].map(nextRetryDelay)).toEqual([30000, 120000, 300000]);
+    expect(nextRetryDelay(3)).toBe(null);
+  });
+});
+
+describe('Import CSV', () => {
+  const opts = (over = {}) => ({ importType: 'depense', existing: {}, today: '2026-11-20', newId: (() => { let i = 0; return () => 'id' + (++i); })(), ...over });
+
+  test('parseCsvLine respecte les guillemets : un « ; » dans un libellé ne coupe pas la cellule', () => {
+    expect(parseCsvLine('Dépenses;2026-11-02;"Courses; marché";Alimentation', ';')).toEqual(['Dépenses', '2026-11-02', 'Courses; marché', 'Alimentation']);
+    expect(parseCsvLine('a;"il dit ""oui""";c', ';')).toEqual(['a', 'il dit "oui"', 'c']);
+  });
+  test('normalizeSens : Crédit/Débit (export de l\'app), credit/debit, C/D, +/-', () => {
+    ['Crédit', 'credit', 'C', '+', 'CREDIT'].forEach(v => expect(normalizeSens(v)).toBe('credit'));
+    ['Débit', 'debit', 'D', '-', 'Sortie'].forEach(v => expect(normalizeSens(v)).toBe('debit'));
+    expect(normalizeSens('')).toBe(null);
+    expect(normalizeSens('bof')).toBe(null);
+  });
+  test('normalizeDate : ISO, JJ/MM/AAAA, JJ-MM-AA ; refuse les dates impossibles', () => {
+    expect(normalizeDate('2026-11-02')).toBe('2026-11-02');
+    expect(normalizeDate('02/11/2026')).toBe('2026-11-02');
+    expect(normalizeDate('2.11.26')).toBe('2026-11-02');
+    expect(normalizeDate('2026-11-02 14:30')).toBe('2026-11-02');
+    expect(normalizeDate('31/02/2026')).toBe(null);
+    expect(normalizeDate('demain')).toBe(null);
+  });
+  test('parseAmount : espaces, virgule décimale, séparateurs de milliers, devise, négatifs', () => {
+    expect(parseAmount('650000')).toBe(650000);
+    expect(parseAmount('650 000')).toBe(650000);
+    expect(parseAmount('650\u00a0000 F CFA')).toBe(650000);
+    expect(parseAmount('1 234,50')).toBe(1234.5);
+    expect(parseAmount('1.234,50')).toBe(1234.5);
+    expect(parseAmount('1,500')).toBe(1500);
+    expect(parseAmount('12,5')).toBe(12.5);
+    expect(parseAmount('-5000')).toBe(-5000);
+    expect(parseAmount('(5 000)')).toBe(-5000);
+    expect(Number.isNaN(parseAmount('abc'))).toBe(true);
+    expect(Number.isNaN(parseAmount(''))).toBe(true);
+  });
+
+  test('aller-retour avec l\'export de l\'app (« Crédit/Débit ») : les sens importés sont valides', () => {
+    const csv = '\uFEFFSection;Date;Libellé / Type;Catégorie / Agence;Sens;Montant (FCFA);Note\n' +
+      'Banque;2026-11-01;Salaire;CBAO Dakar;Crédit;650000;virement\n' +
+      'Banque;2026-11-03;Retrait GAB;CBAO Dakar;Débit;100000;\n' +
+      'Dépenses;2026-11-02;Courses marché;Alimentation;Débit;35000;\n';
+    const r = csvToRecords(csv, opts());
+    expect(r.error).toBe(null);
+    expect(r.bancaire.map(x => x.sens)).toEqual(['credit', 'debit']);         // avant la correction : « Crédit » / « Débit » stockés tels quels
+    expect(r.bancaire[0].type).toBe('Salaire');
+    expect(r.depenses[0].categorie).toBe('Alimentation');
+    expect(r.total).toBe(3);
+  });
+
+  test('fichier d\'une seule section (dépenses) : catégories inconnues rangées automatiquement', () => {
+    const csv = 'Date,Libellé,Catégorie,Montant (FCFA)\n02/11/2026,Courses Auchan,Maison riz,"35 000"\n05/11/2026,Taxi,,3000\n';
+    const r = csvToRecords(csv, opts());
+    expect(r.depenses.length).toBe(2);
+    expect(r.depenses[0].categorie).toBe('Alimentation');                     // « Maison riz » → Alimentation
+    expect(r.depenses[0].date).toBe('2026-11-02');
+    expect(r.depenses[0].montant).toBe(35000);
+    expect(r.depenses[1].categorie).toBe('Transport');                        // catégorie vide → déduite du libellé « Taxi »
+  });
+
+  test('banque : sens déduit du type ou du signe si la colonne Sens est absente', () => {
+    const csv = 'Date;Type;Montant;Agence\n2026-11-01;Salaire;650000;CBAO Dakar\n2026-11-03;Retrait GAB;100000;CBAO Dakar\n2026-11-04;Virement;-5000;Wave\n';
+    const r = csvToRecords(csv, opts({ importType: 'bancaire' }));
+    expect(r.bancaire.map(x => x.sens)).toEqual(['credit', 'debit', 'debit']);
+    expect(r.bancaire[2].montant).toBe(5000);
+  });
+
+  test('les lignes invalides sont ignorées AVEC la raison, sans bloquer les autres', () => {
+    const csv = 'Date;Libellé;Catégorie;Montant\n2026-11-02;Ok;Resto;1000\n31/02/2026;Mauvaise date;Resto;1000\n2026-11-03;Sans montant;Resto;\n';
+    const r = csvToRecords(csv, opts());
+    expect(r.total).toBe(1);
+    expect(r.skipped.length).toBe(2);
+    expect(r.skipped[0]).toEqual({ line: 3, reason: 'date invalide « 31/02/2026 »' });
+    expect(r.skipped[1].reason).toContain('montant');
+  });
+
+  test('section inconnue ignorée ; colonne Montant absente → erreur claire', () => {
+    const csv = 'Section;Date;Libellé;Catégorie;Montant\nPoubelle;2026-11-02;x;y;100\n';
+    expect(csvToRecords(csv, opts()).skipped[0].reason).toContain('section inconnue');
+    expect(csvToRecords('Date;Libellé\n2026-11-02;x\n', opts()).error).toContain('Montant');
+    expect(csvToRecords('', opts()).error).toBe('Fichier vide ou invalide');
+  });
+
+  test('doublons : réimporter le même fichier n\'ajoute rien ; deux lignes identiques dans un même fichier sont conservées', () => {
+    const csv = 'Date;Libellé;Catégorie;Montant\n2026-11-02;Taxi;Transport;3000\n2026-11-02;Taxi;Transport;3000\n';
+    const first = csvToRecords(csv, opts());
+    expect(first.total).toBe(2);                                              // deux courses identiques le même jour : légitime
+    const again = csvToRecords(csv, opts({ existing: { depenses: first.depenses } }));
+    expect(again.total).toBe(0);
+    expect(again.duplicates).toBe(2);
+  });
+
+  test('date vide → date du jour fournie ; séparateur virgule détecté', () => {
+    const r = csvToRecords('Libellé,Catégorie,Montant\nCafé,Resto,1500\n', opts());
+    expect(r.depenses[0].date).toBe('2026-11-20');
   });
 });
