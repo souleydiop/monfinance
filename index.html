@@ -460,7 +460,7 @@
         <div class="title">FINANCE</div>
         <div class="sub" id="header-sub">Mai 2026</div>
 
-        <div class="drive-status" id="drive-status">
+        <div class="drive-status" id="drive-status" onclick="onDriveStatusTap()" style="cursor:pointer" title="Toucher pour synchroniser / se reconnecter">
           <div class="drive-dot" id="drive-dot"></div>
           <span id="drive-label">Non connecté</span>
         </div>
@@ -1485,78 +1485,36 @@ function loadCSVFile(input) {
   if (!file) return;
   const status = document.getElementById('imp-file-status');
   status.textContent = 'Lecture en cours...';
-  const reader = new FileReader();
-  reader.onload = e => {
+
+  const process = text => {
     try {
-      const text = e.target.result;
-      // Remove BOM if present
-      const clean = text.replace(/^﻿/, '');
-      const lines = clean.split('\n').map(l => l.trim()).filter(Boolean);
-      if (lines.length < 2) { status.textContent = '⚠️ Fichier vide ou invalide'; return; }
-
-      // Detect separator (; or ,)
-      const sep = lines[0].includes(';') ? ';' : ',';
-      const headers = lines[0].split(sep).map(h => h.replace(/"/g,'').trim().toLowerCase());
-      const dataLines = lines.slice(1);
-
-      let rev = 0, dep = 0, ban = 0;
-
-      dataLines.forEach(line => {
-        const cols = line.split(sep).map(c => c.replace(/^"|"$/g,'').trim());
-        // Detect format: Export complet has Section column
-        const sectionIdx = headers.indexOf('section');
-        const dateIdx = headers.findIndex(h => h.includes('date'));
-        const labelIdx = headers.findIndex(h => h.includes('lib') || h.includes('type'));
-        const montantIdx = headers.findIndex(h => h.includes('montant'));
-        const catIdx = headers.findIndex(h => h.includes('cat') || h.includes('agence'));
-        const sensIdx = headers.findIndex(h => h.includes('sens'));
-        const noteIdx = headers.findIndex(h => h.includes('note'));
-
-        const date = cols[dateIdx] || today();
-        const label = cols[labelIdx] || 'Import CSV';
-        const montant = parseFloat((cols[montantIdx]||'0').replace(/\s/g,'').replace(',','.'));
-        const categorie = cols[catIdx] || 'Autre';
-        const sens = cols[sensIdx] || 'debit';
-        const note = cols[noteIdx] || '';
-
-        if (!montant || isNaN(montant)) return;
-
-        if (sectionIdx >= 0) {
-          // Export complet format
-          const section = (cols[sectionIdx]||'').toLowerCase();
-          if (section === 'banque') {
-            appData.bancaire.push({ id: uid(), type: label, montant, date, sens, agence: categorie, note });
-            ban++;
-          } else if (section === 'dépenses' || section === 'depenses') {
-            appData.depenses.push({ id: uid(), label, montant, date, categorie });
-            dep++;
-          } else if (section === 'revenus') {
-            appData.revenus.push({ id: uid(), label, montant, date, categorie });
-            rev++;
-          }
-        } else {
-          // Single section format — use selected importType
-          if (importType === 'bancaire') {
-            appData.bancaire.push({ id: uid(), type: label, montant, date, sens, agence: categorie, note });
-            ban++;
-          } else if (importType === 'depense') {
-            appData.depenses.push({ id: uid(), label, montant, date, categorie });
-            dep++;
-          } else {
-            appData.revenus.push({ id: uid(), label, montant, date, categorie });
-            rev++;
-          }
-        }
-      });
-
-      saveData();
-      renderCurrent();
-      const total = rev + dep + ban;
-      status.innerHTML = `<span style="color:var(--green);font-weight:700">✅ ${total} ligne(s) importée(s)</span><br/><span style="font-size:10px">${rev} revenus · ${dep} dépenses · ${ban} opérations banque</span>`;
-      showToast('✅ CSV importé — ' + total + ' lignes');
-    } catch(err) {
+      const r = csvToRecords(text, { importType, existing: appData, today: today(), newId: uid });
+      if (r.error) { status.textContent = '⚠️ ' + r.error; return; }
+      appData.bancaire.push(...r.bancaire);
+      appData.depenses.push(...r.depenses);
+      appData.revenus.push(...r.revenus);
+      if (r.total) { saveData(); renderCurrent(); }
+      const skippedTxt = r.skipped.length
+        ? `<br/><span style="color:var(--orange);font-size:10px">⚠️ ${r.skipped.length} ligne(s) ignorée(s) : ` +
+          r.skipped.slice(0, 3).map(x => `ligne ${x.line} (${esc(x.reason)})`).join(', ') + (r.skipped.length > 3 ? '…' : '') + '</span>' : '';
+      const dupTxt = r.duplicates ? `<br/><span style="font-size:10px">${r.duplicates} doublon(s) déjà présent(s) : non réimporté(s)</span>` : '';
+      status.innerHTML = `<span style="color:var(--green);font-weight:700">✅ ${r.total} ligne(s) importée(s)</span><br/>` +
+        `<span style="font-size:10px">${r.revenus.length} revenus · ${r.depenses.length} dépenses · ${r.bancaire.length} opérations banque</span>` + dupTxt + skippedTxt;
+      showToast(r.total ? '✅ CSV importé — ' + r.total + ' lignes' : 'Aucune nouvelle ligne à importer');
+    } catch (err) {
       status.textContent = '❌ Erreur lecture : ' + err.message;
     }
+  };
+
+  // UTF-8 d'abord ; si des caractères « � » apparaissent (CSV Excel Windows), on relit en windows-1252
+  const reader = new FileReader();
+  reader.onload = e => {
+    const text = e.target.result;
+    if (text.includes('\uFFFD')) {
+      const r2 = new FileReader();
+      r2.onload = e2 => process(e2.target.result);
+      r2.readAsText(file, 'windows-1252');
+    } else process(text);
   };
   reader.readAsText(file, 'UTF-8');
 }
@@ -2186,7 +2144,7 @@ function exportExcel(section) {
 
   const csv = BOM + rows.map(r => r.map(cell => {
     const s = String(cell).replace(/"/g,'""');
-    return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s}"` : s;
+    return s.includes(',') || s.includes(';') || s.includes('"') || s.includes('\n') ? `"${s}"` : s;
   }).join(';')).join('\n');
 
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -3236,24 +3194,60 @@ function connectDrive() {
 }
 
 // ── Gère l'expiration ou l'invalidité du token Google (401) ───────────────────
-function handleDriveAuthExpired() {
+// ── Gestion centralisée des erreurs Drive ───────────────────────────────────
+let driveRetryTimer = null, driveRetryAttempt = 0;
+let driveSaving = false, driveSaveQueued = false;
+
+function handleDriveAuthExpired(info) {
   driveAccessToken = null;
   localStorage.removeItem('drive_token');
   localStorage.removeItem('drive_token_expiry');
   if (driveSyncTimer) clearInterval(driveSyncTimer);
-  updateDriveStatus('error', 'Session expirée — reconnectez');
-  showToast('⚠️ Session Google Drive expirée, reconnectez-vous');
+  clearTimeout(driveRetryTimer);
+  updateDriveStatus('error', (info && info.label) || 'Reconnexion requise');
+  showToast('⚠️ ' + ((info && info.message) || 'Session Google Drive expirée') + ' — touchez l\'état de synchro pour vous reconnecter');
 }
 
-// Wrapper fetch qui détecte un token expiré/invalide au lieu de rester bloqué
-async function driveFetch(url, options = {}) {
-  const res = await fetch(url, options);
-  if (res.status === 401 || res.status === 403) {
-    handleDriveAuthExpired();
-    throw new Error('Session Drive expirée ou accès refusé');
-  }
-  return res;
+function scheduleDriveRetry() {
+  clearTimeout(driveRetryTimer);
+  const delay = nextRetryDelay(driveRetryAttempt);
+  if (delay == null) { driveRetryAttempt = 0; return; }          // abandon : la prochaine modification relancera la synchro
+  driveRetryAttempt++;
+  driveRetryTimer = setTimeout(() => { if (driveAccessToken) saveToDrive(); }, delay);
 }
+
+// Affiche la VRAIE cause (et ne l'écrase plus par un message générique)
+function handleDriveError(e, context) {
+  const info = (e && e.drive) || classifyDriveError({ network: e instanceof TypeError });
+  console.error('Drive error (' + context + '):', e);
+  if (info.kind === 'auth') { handleDriveAuthExpired(info); return info; }
+  updateDriveStatus('error', info.label);
+  if (info.retryable && context === 'save') scheduleDriveRetry();
+  return info;
+}
+
+// Wrapper fetch : toute réponse non réussie lève une erreur classée (plus de faux « Sync ✓ »)
+async function driveFetch(url, options = {}) {
+  let res;
+  try { res = await fetch(url, options); }
+  catch (e) { const err = new Error('network'); err.drive = classifyDriveError({ network: true }); throw err; }
+  if (res.ok) return res;
+  let body = null;
+  try { body = await res.clone().json(); } catch {}
+  const err = new Error('Drive HTTP ' + res.status);
+  err.status = res.status;
+  err.drive = classifyDriveError({ status: res.status, body });
+  throw err;
+}
+
+// Toucher l'état dans l'en-tête : (re)connexion si besoin, sinon synchronisation immédiate
+function onDriveStatusTap() {
+  if (!driveAccessToken) { connectDrive(); return; }
+  showToast('☁️ Synchronisation…');
+  driveRetryAttempt = 0;
+  saveToDrive();
+}
+window.addEventListener('online', () => { if (driveAccessToken) saveToDrive(); });   // retour du réseau : on renvoie les modifications
 
 function disconnectDrive() {
   driveAccessToken = null;
@@ -3269,59 +3263,61 @@ function disconnectDrive() {
 // ── Save to Drive ─────────────────────────────────────────────────────────────
 async function saveToDrive() {
   if (!driveAccessToken) return;
+  // Un seul envoi à la fois : évite de créer deux fichiers si deux sauvegardes se chevauchent
+  if (driveSaving) { driveSaveQueued = true; return; }
+  driveSaving = true;
   updateDriveStatus('syncing', 'Sauvegarde...');
   try {
     const payload = JSON.stringify({ ...appData, savedAt: new Date().toISOString() });
-    const blob = new Blob([payload], { type: 'application/json' });
+    const auth = { Authorization: `Bearer ${driveAccessToken}` };
 
-    if (!driveFileId) {
-      // Search for existing file first
-      const searchRes = await driveFetch(
-        `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='${DRIVE_FILE_NAME}'`,
-        { headers: { Authorization: `Bearer ${driveAccessToken}` } }
-      );
-      const searchData = await searchRes.json();
-      const foundId = pickDriveFileId(searchData);
-      if (foundId) {
-        driveFileId = foundId;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!driveFileId) {
+        const searchRes = await driveFetch(
+          `https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='${DRIVE_FILE_NAME}'`,
+          { headers: auth });
+        const foundId = pickDriveFileId(await searchRes.json());
+        if (foundId) { driveFileId = foundId; localStorage.setItem('drive_file_id', driveFileId); }
+      }
+      if (driveFileId) {
+        try {
+          await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${driveFileId}?uploadType=media`, {
+            method: 'PATCH', headers: { ...auth, 'Content-Type': 'application/json' }, body: payload });
+          break;
+        } catch (e) {
+          // Fichier supprimé côté Drive : on oublie l'identifiant et on le recrée
+          if (e.status === 404 && attempt === 0) { driveFileId = null; localStorage.removeItem('drive_file_id'); continue; }
+          throw e;
+        }
+      } else {
+        const meta = JSON.stringify({ name: DRIVE_FILE_NAME, parents: ['appDataFolder'] });
+        const form = new FormData();
+        form.append('metadata', new Blob([meta], { type: 'application/json' }));
+        form.append('file', new Blob([payload], { type: 'application/json' }));
+        const res = await driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+          method: 'POST', headers: auth, body: form });
+        const data = await res.json();
+        driveFileId = data.id;
         localStorage.setItem('drive_file_id', driveFileId);
+        break;
       }
     }
 
-    if (driveFileId) {
-      // Update existing file
-      await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${driveFileId}?uploadType=media`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${driveAccessToken}`, 'Content-Type': 'application/json' },
-        body: payload,
-      });
-    } else {
-      // Create new file in appDataFolder
-      const meta = JSON.stringify({ name: DRIVE_FILE_NAME, parents: ['appDataFolder'] });
-      const form = new FormData();
-      form.append('metadata', new Blob([meta], { type: 'application/json' }));
-      form.append('file', blob);
-      const res = await driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${driveAccessToken}` },
-        body: form,
-      });
-      const data = await res.json();
-      driveFileId = data.id;
-      localStorage.setItem('drive_file_id', driveFileId);
-    }
-
+    driveRetryAttempt = 0; clearTimeout(driveRetryTimer);
     lastSyncTime = new Date();
     const timeStr = lastSyncTime.toLocaleTimeString('fr-FR', {hour:'2-digit',minute:'2-digit'});
     updateDriveStatus('connected', `Sync ${timeStr} ✓`);
   } catch(e) {
-    console.error('Drive save error:', e);
-    updateDriveStatus('error', 'Erreur sync');
+    handleDriveError(e, 'save');
+  } finally {
+    driveSaving = false;
+    if (driveSaveQueued && driveAccessToken) { driveSaveQueued = false; saveToDrive(); }
+    else driveSaveQueued = false;
   }
 }
 
 // ── Load from Drive ───────────────────────────────────────────────────────────
-async function loadFromDrive() {
+async function loadFromDrive(retried = false) {
   if (!driveAccessToken) return;
   updateDriveStatus('syncing', 'Chargement...');
   try {
@@ -3362,10 +3358,16 @@ async function loadFromDrive() {
         showToast('✅ Données locales plus récentes');
       }
       updateDriveStatus('connected', 'Drive connecté ✓');
+    } else {
+      updateDriveStatus('error', 'Sauvegarde invalide');
+      showToast('⚠️ La sauvegarde Drive est invalide : vos données locales sont conservées');
     }
   } catch(e) {
-    console.error('Drive load error:', e);
-    updateDriveStatus('error', 'Erreur chargement');
+    if (e.status === 404 && !retried) {            // identifiant périmé (fichier supprimé) : on le cherche à nouveau
+      driveFileId = null; localStorage.removeItem('drive_file_id');
+      return loadFromDrive(true);
+    }
+    handleDriveError(e, 'load');
   }
 }
 
@@ -3430,9 +3432,8 @@ async function confirmRestoreFromDrive() {
       showToast('❌ Sauvegarde Drive invalide');
     }
   } catch(e) {
-    console.error('Drive restore error:', e);
-    updateDriveStatus('error', 'Erreur restauration');
-    showToast('❌ Erreur lors de la restauration');
+    const info = handleDriveError(e, 'restore');
+    showToast('❌ Restauration impossible : ' + info.message);
   }
 }
 
@@ -3475,7 +3476,7 @@ function restoreDriveSession() {
     // on l'efface plutôt que de rester bloqué à essayer de l'utiliser.
     localStorage.removeItem('drive_token');
     localStorage.removeItem('drive_token_expiry');
-    updateDriveStatus('', 'Session expirée — reconnectez');
+    updateDriveStatus('error', 'Reconnexion requise');
   }
 }
 
