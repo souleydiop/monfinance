@@ -875,6 +875,148 @@ function buildAiSummary(res, opts = {}) {
   return out;
 }
 
+// ── Erreurs Google Drive : on distingue session expirée, quota, fichier supprimé, panne, réseau ──
+// → { kind, label (court, pour l'en-tête), message, retryable }
+function classifyDriveError({ status, body, network } = {}) {
+  if (network) return { kind: 'network', label: 'Hors ligne', message: 'Pas de connexion : nouvelle tentative automatique', retryable: true };
+  const reason = body && body.error && ((body.error.errors && body.error.errors[0] && body.error.errors[0].reason) || body.error.status) || '';
+  if (status === 401) return { kind: 'auth', label: 'Reconnexion requise', message: 'Session Google Drive expirée', retryable: false };
+  if (status === 403 && /rateLimit|quota|limitExceeded/i.test(String(reason))) {
+    return { kind: 'rate', label: 'Limite Google', message: 'Limite Google atteinte : nouvelle tentative automatique', retryable: true };
+  }
+  if (status === 403) return { kind: 'auth', label: 'Accès Drive refusé', message: 'Accès Google Drive refusé (autorisations)', retryable: false };
+  if (status === 404) return { kind: 'notfound', label: 'Fichier introuvable', message: 'Fichier de sauvegarde introuvable sur Drive', retryable: true };
+  if (status === 429) return { kind: 'rate', label: 'Limite Google', message: 'Trop de requêtes : nouvelle tentative automatique', retryable: true };
+  if (status >= 500) return { kind: 'server', label: 'Google indisponible', message: 'Google Drive est momentanément indisponible', retryable: true };
+  return { kind: 'other', label: 'Erreur sync', message: 'Erreur de synchronisation Drive' + (status ? ' (HTTP ' + status + ')' : ''), retryable: true };
+}
+// Nouvel essai après 30 s, 2 min puis 5 min ; ensuite on abandonne (la prochaine modification relancera la synchro)
+function nextRetryDelay(attempt) {
+  const delays = [30000, 120000, 300000];
+  return attempt >= 0 && attempt < delays.length ? delays[attempt] : null;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// IMPORT CSV — tolérant (guillemets, dates JJ/MM/AAAA, montants « 1 234,50 », Crédit/Débit, doublons)
+// ═══════════════════════════════════════════════════════════════════════════════
+function _plain(s) { return String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim(); }
+
+// Découpe une ligne en respectant les guillemets (« "a;b" » reste une seule cellule, « "" » = guillemet)
+function parseCsvLine(line, sep) {
+  const out = []; let cur = '', q = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) {
+      if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === sep) { out.push(cur.trim()); cur = ''; }
+    else cur += ch;
+  }
+  out.push(cur.trim());
+  return out;
+}
+// « Crédit », « credit », « C », « + » → 'credit' ; « Débit », « D », « - » → 'debit' ; sinon null
+function normalizeSens(v) {
+  const t = _plain(v);
+  if (['credit', 'c', 'cr', '+', 'entree', 'recette'].includes(t)) return 'credit';
+  if (['debit', 'd', 'db', '-', 'sortie', 'depense'].includes(t)) return 'debit';
+  return null;
+}
+// AAAA-MM-JJ, AAAA/MM/JJ, JJ/MM/AAAA, JJ-MM-AA… → 'AAAA-MM-JJ' (null si invalide, ex. 31/02)
+function normalizeDate(v) {
+  const t = String(v == null ? '' : v).trim();
+  let y, m, d, mt;
+  if ((mt = t.match(/^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})/))) { y = +mt[1]; m = +mt[2]; d = +mt[3]; }
+  else if ((mt = t.match(/^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{2}|\d{4})$/))) { d = +mt[1]; m = +mt[2]; y = +mt[3]; if (y < 100) y += 2000; }
+  else return null;
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+// « 1 234 567 », « 1.234,50 », « 650000 F CFA », « (5 000) » → nombre (négatif si - ou parenthèses) ; NaN si illisible
+function parseAmount(v) {
+  let t = String(v == null ? '' : v).trim();
+  if (!t) return NaN;
+  const neg = /^\(.*\)$/.test(t) || /^[-−]/.test(t);
+  t = t.replace(/[^\d.,]/g, '');
+  if (!t) return NaN;
+  const hasC = t.includes(','), hasD = t.includes('.');
+  let norm;
+  if (hasC && hasD) {
+    const dec = t.lastIndexOf(',') > t.lastIndexOf('.') ? ',' : '.', th = dec === ',' ? '.' : ',';
+    norm = t.split(th).join('').replace(dec, '.');
+  } else if (hasC || hasD) {
+    const sep = hasC ? ',' : '.', parts = t.split(sep);
+    norm = (parts.length > 2 || parts[1].length === 3) ? parts.join('') : parts.join('.');   // « 1,500 » = 1500 ; « 12,5 » = 12,5
+  } else norm = t;
+  const n = parseFloat(norm);
+  return isNaN(n) ? NaN : (neg ? -n : n);
+}
+function _canonBankType(v) {
+  const k = _plain(v);
+  return TYPES_BANCAIRE.find(t => _plain(t) === k) || null;
+}
+
+// Transforme un texte CSV en enregistrements prêts à ajouter. Ne modifie rien ; renvoie aussi les lignes ignorées (avec la raison).
+// Formats acceptés : « Export complet » de l'app (colonne Section) ou fichier d'une seule section (importType).
+function csvToRecords(text, { importType = 'depense', existing = {}, today = '', newId = () => String(Math.random()) } = {}) {
+  const res = { bancaire: [], depenses: [], revenus: [], skipped: [], duplicates: 0, total: 0, error: null };
+  const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (lines.length < 2) { res.error = 'Fichier vide ou invalide'; return res; }
+
+  const sep = [';', '\t', ','].map(c => [c, lines[0].split(c).length - 1]).sort((a, b) => b[1] - a[1])[0][0];
+  const headers = parseCsvLine(lines[0], sep).map(_plain);
+  const find = (...keys) => headers.findIndex(h => keys.some(k => h.includes(k)));
+  const iSection = headers.indexOf('section');
+  const iDate = find('date'), iLabel = find('lib', 'type', 'descr'), iMont = find('montant', 'amount');
+  const iCat = find('categ', 'agence', 'compte'), iSens = find('sens', 'mouvement'), iNote = find('note', 'comment');
+  if (iMont < 0) { res.error = 'Colonne « Montant » introuvable'; return res; }
+
+  const keyOf = {
+    bancaire: r => `${r.date}|${_plain(r.type)}|${r.sens}|${r.montant}|${_plain(r.agence)}`,
+    depenses: r => `${r.date}|${normalizeLabel(r.label)}|${r.categorie}|${r.montant}`,
+    revenus:  r => `${r.date}|${_plain(r.label)}|${r.montant}`,
+  };
+  const known = {};   // doublons recherchés uniquement vs les données EXISTANTES (deux lignes identiques dans le fichier restent valides)
+  Object.keys(keyOf).forEach(k => { known[k] = new Set((existing[k] || []).map(keyOf[k])); });
+
+  lines.slice(1).forEach((line, n) => {
+    const lineNo = n + 2, c = parseCsvLine(line, sep);
+    const g = i => (i >= 0 ? (c[i] || '') : '');
+    const skip = reason => res.skipped.push({ line: lineNo, reason });
+
+    const amountRaw = parseAmount(g(iMont));
+    if (!amountRaw) { skip('montant manquant ou invalide'); return; }
+    const montant = Math.abs(amountRaw);
+    const dateRaw = g(iDate);
+    const date = dateRaw ? normalizeDate(dateRaw) : today;
+    if (!date) { skip(`date invalide « ${dateRaw} »`); return; }
+
+    let kind;
+    if (iSection >= 0) {
+      const sec = _plain(g(iSection));
+      kind = sec === 'banque' ? 'bancaire' : sec === 'depenses' ? 'depenses' : sec === 'revenus' ? 'revenus' : null;
+      if (!kind) { skip(`section inconnue « ${g(iSection)} »`); return; }
+    } else kind = importType === 'bancaire' ? 'bancaire' : importType === 'depense' ? 'depenses' : 'revenus';
+
+    let rec;
+    if (kind === 'bancaire') {
+      const typeRaw = g(iLabel) || 'Virement', type = _canonBankType(typeRaw) || typeRaw;
+      const sens = normalizeSens(g(iSens)) || (amountRaw < 0 ? 'debit' : (BANK_TYPE_SENS[type] || 'debit'));
+      rec = { id: newId(), type, montant, date, sens, agence: g(iCat) || 'Autre', note: g(iNote) };
+    } else if (kind === 'depenses') {
+      const label = g(iLabel) || 'Import CSV';
+      rec = { id: newId(), label, montant, date, categorie: migrateCategorie(g(iCat), label) };   // catégorie inconnue → rangée automatiquement
+    } else {
+      rec = { id: newId(), label: g(iLabel) || 'Import CSV', montant, date, categorie: g(iCat) || 'Autre' };
+    }
+    if (known[kind].has(keyOf[kind](rec))) { res.duplicates++; return; }
+    res[kind].push(rec);
+    res.total++;
+  });
+  return res;
+}
+
 // ── Export UMD : window.* dans le navigateur, module.exports sous Node/Jest ──
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
@@ -889,7 +1031,7 @@ if (typeof module !== 'undefined' && module.exports) {
     isTransfer, computeAccountBalances, buildTransferOps, WALLET_ACCOUNTS,
     isCashWithdrawal, getCashStatus, getCashSummary, CASH_TYPES,
     monthlyPayment, buildAmortization, loanStatus, getDebtSummary,
-    isTokenValid, isValidDriveBackup, isDriveDataNewer, pickDriveFileId,
+    isTokenValid, isValidDriveBackup, isDriveDataNewer, pickDriveFileId, classifyDriveError, nextRetryDelay, parseCsvLine, normalizeSens, normalizeDate, parseAmount, csvToRecords,
     DepenseSchema, BancaireSchema, RevenuSchema, AppDataSchema,
   };
 }
