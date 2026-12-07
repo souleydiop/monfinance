@@ -39,6 +39,9 @@ const {
   normalizeDate,
   parseAmount,
   csvToRecords,
+  searchOperations,
+  filterExpenses,
+  spendingStats,
   TYPES_BANCAIRE,
 } = require('../assets/utils.js');
 
@@ -856,5 +859,104 @@ describe('Import CSV', () => {
   test('date vide → date du jour fournie ; séparateur virgule détecté', () => {
     const r = csvToRecords('Libellé,Catégorie,Montant\nCafé,Resto,1500\n', opts());
     expect(r.depenses[0].date).toBe('2026-11-20');
+  });
+});
+
+describe('Recherche dans les opérations', () => {
+  const ops = [
+    { id: 1, title: 'Courses marché', categorie: 'Alimentation', date: '2026-07-05', montant: 35000, sens: 'debit', isDep: true },
+    { id: 2, title: 'Taxi Plateau', categorie: 'Transport', date: '2026-07-06', montant: 3000, sens: 'debit', isDep: true },
+    { id: 3, title: 'Salaire — paie juillet', type: 'Salaire', agence: 'CBAO Dakar', note: 'virement employeur', date: '2026-07-01', montant: 650000, sens: 'credit', isDep: false },
+    { id: 4, title: 'Retrait GAB — cash', type: 'Retrait GAB', agence: 'Orange Money', date: '2026-06-20', montant: 100000, sens: 'debit', isDep: false },
+    { id: 5, title: 'École Blossom', categorie: 'École', date: '2025-09-10', montant: 95000, sens: 'debit', isDep: true },
+  ];
+  const ids = q => searchOperations(ops, q).map(o => o.id);
+  test('requête vide → tout', () => { expect(ids('')).toEqual([1, 2, 3, 4, 5]); expect(ids('   ')).toEqual([1, 2, 3, 4, 5]); });
+  test('libellé, sans tenir compte de la casse ni des accents', () => { expect(ids('MARCHE')).toEqual([1]); expect(ids('ecole')).toEqual([5]); });
+  test('catégorie, agence et note', () => { expect(ids('transport')).toEqual([2]); expect(ids('orange')).toEqual([4]); expect(ids('employeur')).toEqual([3]); });
+  test('plusieurs mots : tous doivent correspondre', () => { expect(ids('courses alimentation')).toEqual([1]); expect(ids('courses transport')).toEqual([]); });
+  test('montant brut ou avec espaces', () => { expect(ids('650000')).toEqual([3]); expect(ids('650 000')).toEqual([3]); expect(ids('35000')).toEqual([1]); });
+  test('mois et année en toutes lettres, ou date', () => { expect(ids('juillet 2026')).toEqual([1, 2, 3]); expect(ids('juin')).toEqual([4]); expect(ids('2025')).toEqual([5]); expect(ids('2026-07-06')).toEqual([2]); });
+  test('nature : crédit / débit / dépense', () => { expect(ids('credit')).toEqual([3]); expect(ids('depense')).toEqual([1, 2, 5]); expect(ids('debit')).toEqual([4]); });
+});
+
+describe('Analyse d\'une dépense ou catégorie : par mois, par année', () => {
+  const d = (id, label, cat, montant, date) => ({ id, label, categorie: cat, montant, date });
+  const depenses = [
+    d(1, 'Courses marché', 'Alimentation', 30000, '2025-01-10'), d(2, 'Courses marché', 'Alimentation', 20000, '2025-02-10'),
+    d(3, 'Courses Auchan', 'Alimentation', 10000, '2025-02-20'), d(4, 'Courses marché', 'Alimentation', 40000, '2025-12-15'),
+    d(5, 'Courses marché', 'Alimentation', 36000, '2026-01-10'), d(6, 'Courses marché', 'Alimentation', 20000, '2026-02-10'),
+    d(7, 'Courses Auchan', 'Alimentation', 10000, '2026-03-05'),
+    d(8, 'Taxi', 'Transport', 5000, '2026-01-12'), d(9, 'Taxi', 'Transport', 7000, '2026-03-12'),
+  ];
+  const now = new Date('2026-04-15T12:00:00');
+
+  test('filtre par catégorie et/ou libellé (accents ignorés)', () => {
+    expect(filterExpenses(depenses, { cat: 'Transport' }).length).toBe(2);
+    expect(filterExpenses(depenses, { text: 'AUCHAN' }).length).toBe(2);
+    expect(filterExpenses(depenses, { cat: 'Alimentation', text: 'marche' }).length).toBe(5);
+    expect(filterExpenses(depenses, {}).length).toBe(9);
+  });
+  test('totaux par mois d\'une catégorie sur l\'année choisie', () => {
+    const s = spendingStats(depenses, { cat: 'Alimentation' }, 2026, now);
+    expect(s.year).toBe(2026);
+    expect(s.byMonth.length).toBe(12);
+    expect(s.byMonth[0].total).toBe(36000);
+    expect(s.byMonth[1].total).toBe(20000);
+    expect(s.byMonth[2].total).toBe(10000);
+    expect(s.byMonth[3].total).toBe(0);
+    expect(s.byMonth[0].count).toBe(1);
+  });
+  test('total de l\'année, moyenne mensuelle sur les mois écoulés, mois le moins / le plus cher', () => {
+    const s = spendingStats(depenses, { cat: 'Alimentation' }, 2026, now);
+    expect(s.yearTotal).toBe(66000);
+    expect(s.yearCount).toBe(3);
+    expect(s.avgPerMonth).toBe(66000 / 4);                       // 4 mois écoulés en 2026 (avril)
+    expect(s.worst.label).toBe('janv.');
+    expect(s.best.label).toBe('mars');
+  });
+  test('comparaison au mois précédent et au même mois de l\'année précédente', () => {
+    const m = spendingStats(depenses, { cat: 'Alimentation' }, 2026, now).byMonth;
+    expect(m[0].vsPrevMonth.delta).toBe(36000 - 40000);          // janv. 2026 vs déc. 2025
+    expect(m[0].vsPrevMonth.pct).toBeCloseTo(-0.1, 5);
+    expect(m[0].vsSameMonthLastYear.delta).toBe(6000);           // 36 000 vs 30 000 en janv. 2025
+    expect(m[0].vsSameMonthLastYear.pct).toBeCloseTo(0.2, 5);
+    expect(m[1].vsPrevMonth.delta).toBe(-16000);
+    expect(m[1].vsSameMonthLastYear.delta).toBe(-10000);         // 20 000 vs 30 000 en fév. 2025
+    expect(m[3].vsPrevMonth.delta).toBe(-10000);                 // avril (0) vs mars (10 000)
+  });
+  test('mois précédent vide → « nouveau » (pct null) ; vide des deux côtés ou avant le début de l\'historique → pas de comparaison', () => {
+    const m = spendingStats(depenses, { cat: 'Transport' }, 2026, now).byMonth;   // taxis : janv. 5 000, févr. 0, mars 7 000
+    expect(m[0].vsPrevMonth).toBe(null);                          // janvier = tout début de l'historique : rien avant
+    expect(m[0].vsSameMonthLastYear).toBe(null);
+    expect(m[2].vsPrevMonth).toEqual({ delta: 7000, pct: null }); // mars vs février (0) : « nouveau »
+    expect(m[4].vsPrevMonth).toBe(null);                          // mai vs avril : tous deux vides
+  });
+  test('totaux par année avec variation d\'une année sur l\'autre', () => {
+    const s = spendingStats(depenses, { cat: 'Alimentation' }, 2026, now);
+    expect(s.years).toEqual([2025, 2026]);
+    const y25 = s.byYear.find(y => y.year === 2025), y26 = s.byYear.find(y => y.year === 2026);
+    expect(y25.total).toBe(100000);
+    expect(y25.avgPerMonth).toBeCloseTo(100000 / 12, 5);
+    expect(y26.total).toBe(66000);
+    expect(y26.vsPrevYear.delta).toBe(-34000);
+    expect(y26.vsPrevYear.pct).toBeCloseTo(-0.34, 5);
+    expect(y25.vsPrevYear).toBe(null);                           // aucune donnée avant 2025
+    expect(y25.monthsWithData).toBe(3);                          // janvier, février, décembre (4 dépenses, 3 mois)
+    expect(y25.count).toBe(4);
+  });
+  test('analyse par libellé (ex. « courses ») sur toutes catégories', () => {
+    expect(spendingStats(depenses, { text: 'courses' }, 2026, now).yearTotal).toBe(66000);
+    expect(spendingStats(depenses, { text: 'taxi' }, 2026, now).yearTotal).toBe(12000);
+  });
+  test('année par défaut = la plus récente ; mois futurs de l\'année en cours signalés ; aucune donnée gérée', () => {
+    const s = spendingStats(depenses, { cat: 'Alimentation' }, undefined, now);
+    expect(s.year).toBe(2026);
+    expect(s.byMonth[3].future).toBe(false);
+    expect(s.byMonth[4].future).toBe(true);
+    const none = spendingStats(depenses, { cat: 'Loisir' }, undefined, now);
+    expect(none.hasData).toBe(false);
+    expect(none.yearTotal).toBe(0);
+    expect(none.best).toBe(null);
   });
 });
