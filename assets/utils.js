@@ -1017,6 +1017,81 @@ function csvToRecords(text, { importType = 'depense', existing = {}, today = '',
   return res;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// RECHERCHE DANS LES OPÉRATIONS + ANALYSE D'UNE DÉPENSE / CATÉGORIE (mois, année)
+// ═══════════════════════════════════════════════════════════════════════════════
+const MONTHS_SHORT = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
+const MONTHS_LONG = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+
+// Recherche multi-mots (tous les mots doivent correspondre), sans tenir compte des accents ni de la casse.
+// Cherche dans : libellé, type, catégorie, agence, note, nature (crédit/débit/dépense), date (AAAA-MM-JJ, « juillet 2026 »), montant (brut et avec espaces).
+function searchOperations(ops, query) {
+  const tokens = _plain(query).split(/\s+/).filter(Boolean);
+  if (!tokens.length) return ops;
+  return (ops || []).filter(op => {
+    const y = String(op.date || '').slice(0, 4), m = parseInt(String(op.date || '').slice(5, 7), 10);
+    const nature = op.isDep ? 'depense' : (op.sens === 'credit' ? 'credit entree' : 'debit sortie');
+    const montant = String(Math.round(op.montant || 0));
+    const hay = _plain([
+      op.title, op.type, op.categorie, op.agence, op.note, nature, op.date,
+      MONTHS_LONG[m - 1] || '', y, montant, montant.replace(/\B(?=(\d{3})+(?!\d))/g, ' '),
+    ].join(' '));
+    return tokens.every(t => hay.includes(t));
+  });
+}
+
+// Dépenses d'une catégorie (groupe) et/ou dont le libellé contient un texte
+function filterExpenses(depenses, { cat = null, text = '' } = {}) {
+  const q = _plain(text);
+  return (depenses || []).filter(d =>
+    (!cat || getGrpForCat(d.categorie) === cat) && (!q || _plain(d.label).includes(q)));
+}
+
+// Variation entre deux périodes : { delta, pct } — pct = null si la période de référence est vide (« nouveau »)
+function _vs(cur, prev) {
+  if (!prev) return cur > 0 ? { delta: cur, pct: null } : null;
+  return { delta: cur - prev, pct: (cur - prev) / prev };
+}
+
+// Totaux par mois (année choisie) et par année, avec comparaison au mois précédent, au même mois de l'an passé et à l'année précédente.
+// Aucune comparaison avant le début de l'historique (rien à comparer). filter = { cat, text } ; year = année affichée (défaut : la plus récente avec données)
+function spendingStats(depenses, filter = {}, year, now = new Date()) {
+  const items = filterExpenses(depenses, filter);
+  const tot = {}, cnt = {};
+  items.forEach(d => { const k = String(d.date).slice(0, 7); tot[k] = (tot[k] || 0) + d.montant; cnt[k] = (cnt[k] || 0) + 1; });
+  const pad = n => String(n).padStart(2, '0');
+  const years = [...new Set(items.map(d => +String(d.date).slice(0, 4)))].sort((a, b) => a - b);
+  const first = items.length ? items.map(d => String(d.date).slice(0, 7)).sort()[0] : null;   // 1er mois de l'historique
+  const curYear = now.getFullYear(), curMonth = now.getMonth() + 1;
+  const Y = year != null ? +year : (years.length ? years[years.length - 1] : curYear);
+
+  const sumYear = y => { let total = 0, count = 0, months = 0;
+    for (let m = 1; m <= 12; m++) { const k = `${y}-${pad(m)}`; if (cnt[k]) { total += tot[k]; count += cnt[k]; months++; } }
+    return { total, count, months }; };
+  const span = y => (y === curYear ? curMonth : 12);                      // mois écoulés servant à la moyenne
+
+  const byYear = years.map(y => { const s = sumYear(y);
+    return { year: y, total: s.total, count: s.count, monthsWithData: s.months, avgPerMonth: s.total / span(y),
+             vsPrevYear: (first && `${y - 1}-12` >= first) ? _vs(s.total, sumYear(y - 1).total) : null }; });
+
+  const byMonth = [];
+  for (let m = 1; m <= 12; m++) {
+    const k = `${Y}-${pad(m)}`, total = tot[k] || 0;
+    const pk = m === 1 ? `${Y - 1}-12` : `${Y}-${pad(m - 1)}`, sk = `${Y - 1}-${pad(m)}`;
+    byMonth.push({ month: m, key: k, label: MONTHS_SHORT[m - 1], total, count: cnt[k] || 0,
+                   future: Y === curYear && m > curMonth,
+                   vsPrevMonth: (first && pk >= first) ? _vs(total, tot[pk] || 0) : null,
+                   vsSameMonthLastYear: (first && sk >= first) ? _vs(total, tot[sk] || 0) : null });
+  }
+  const ys = sumYear(Y), active = byMonth.filter(x => x.count > 0);
+  return {
+    count: items.length, hasData: items.length > 0, years, year: Y, byMonth, byYear,
+    yearTotal: ys.total, yearCount: ys.count, avgPerMonth: ys.total / span(Y),
+    best: active.length ? active.reduce((a, b) => (b.total < a.total ? b : a)) : null,     // mois le moins dépensier
+    worst: active.length ? active.reduce((a, b) => (b.total > a.total ? b : a)) : null,    // mois le plus cher
+  };
+}
+
 // ── Export UMD : window.* dans le navigateur, module.exports sous Node/Jest ──
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
@@ -1031,7 +1106,7 @@ if (typeof module !== 'undefined' && module.exports) {
     isTransfer, computeAccountBalances, buildTransferOps, WALLET_ACCOUNTS,
     isCashWithdrawal, getCashStatus, getCashSummary, CASH_TYPES,
     monthlyPayment, buildAmortization, loanStatus, getDebtSummary,
-    isTokenValid, isValidDriveBackup, isDriveDataNewer, pickDriveFileId, classifyDriveError, nextRetryDelay, parseCsvLine, normalizeSens, normalizeDate, parseAmount, csvToRecords,
+    isTokenValid, isValidDriveBackup, isDriveDataNewer, pickDriveFileId, classifyDriveError, nextRetryDelay, parseCsvLine, normalizeSens, normalizeDate, parseAmount, csvToRecords, searchOperations, filterExpenses, spendingStats, MONTHS_SHORT, MONTHS_LONG,
     DepenseSchema, BancaireSchema, RevenuSchema, AppDataSchema,
   };
 }
