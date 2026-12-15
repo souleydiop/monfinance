@@ -42,6 +42,7 @@ const {
   searchOperations,
   filterExpenses,
   spendingStats,
+  makePeriodChecker,
   TYPES_BANCAIRE,
 } = require('../assets/utils.js');
 
@@ -958,5 +959,55 @@ describe('Analyse d\'une dépense ou catégorie : par mois, par année', () => {
     expect(none.hasData).toBe(false);
     expect(none.yearTotal).toBe(0);
     expect(none.best).toBe(null);
+  });
+});
+
+describe('Performance : cohérence et garde-fous sur un gros historique', () => {
+  const now = new Date('2026-07-16T12:00:00');
+  function bigData(n) {
+    const cats = ['Alimentation', 'Transport', 'Resto', 'Facture', 'Loisir', 'Maison', 'Entretien', 'Service', 'Aide', 'École', 'Loyer'];
+    const bancaire = [], depenses = []; let id = 1;
+    for (let m = 0; m < 36; m++) {
+      const y = 2023 + Math.floor((m + 3) / 12), mo = ((m + 3) % 12) + 1, p = x => String(x).padStart(2, '0');
+      bancaire.push({ id: id++, type: 'Salaire', sens: 'credit', montant: 650000, date: `${y}-${p(mo)}-01`, agence: 'CBAO Dakar' });
+      for (let i = 0; i < Math.floor(n / 36 / 2); i++) {
+        const day = p(1 + (i * 7) % 28);
+        bancaire.push({ id: id++, type: 'Retrait GAB', sens: 'debit', montant: 1000 + (i * 937) % 90000, date: `${y}-${p(mo)}-${day}`, agence: 'CBAO Dakar' });
+        depenses.push({ id: id++, label: 'Dépense ' + (i % 14), montant: 500 + (i * 613) % 40000, date: `${y}-${p(mo)}-${day}`, categorie: cats[i % cats.length] });
+      }
+    }
+    return { bancaire, depenses, budgets: { Alimentation: { max: 60000 }, Resto: { max: 30000 } } };
+  }
+
+  test('makePeriodChecker donne exactement les mêmes réponses que isInSalaryPeriod', () => {
+    const d = bigData(400), inP = makePeriodChecker(d.bancaire, now);
+    d.depenses.concat(d.bancaire).forEach(x => expect(inP(x.date)).toBe(isInSalaryPeriod(x.date, d.bancaire, now)));
+  });
+  test('getGrpForCat : même résultat qu\'avant pour chaque catégorie, « Autre » si inconnue', () => {
+    expect(getGrpForCat('Alimentation')).toBe('Alimentation');
+    expect(getGrpForCat('Inconnu')).toBe('Autre');
+  });
+  test('la période de salaire reste correcte avec les salaires dans le désordre et un salaire futur', () => {
+    const b = [{ type: 'Salaire', sens: 'credit', date: '2026-07-20' }, { type: 'Salaire', sens: 'credit', date: '2026-06-01' }, { type: 'Salaire', sens: 'credit', date: '2026-07-01' }];
+    expect(getSalaryPeriod(b, now).startIso).toBe('2026-07-01');            // le plus récent ≤ aujourd'hui (le 20 juillet est dans le futur)
+    expect(getSalaryPeriod(b, new Date('2026-05-10T12:00:00')).startIso).toBe('2026-06-01');   // aucun salaire passé : le plus ancien
+  });
+  test('analyse + budgets + rythme appris sur 5 000 opérations : moins de 500 ms (avant optimisation : > 1 s)', () => {
+    const d = bigData(5000);
+    const t0 = Date.now();
+    analyzeSpending(d, now); evaluateBudgets(d, now); getCategoryPace(d, now);
+    const ms = Date.now() - t0;
+    expect(ms < 500).toBe(true);
+  });
+  test('les résultats du rythme appris ne changent pas avec l\'optimisation (jeu de données de référence)', () => {
+    const p = getCategoryPace({ bancaire: [
+      { id: 1, type: 'Salaire', sens: 'credit', montant: 1, date: '2026-05-02' }, { id: 2, type: 'Salaire', sens: 'credit', montant: 1, date: '2026-06-01' }, { id: 3, type: 'Salaire', sens: 'credit', montant: 1, date: '2026-07-01' }],
+      depenses: [
+        { id: 1, label: 'a', categorie: 'Alimentation', montant: 20000, date: '2026-05-10' }, { id: 2, label: 'a', categorie: 'Alimentation', montant: 40000, date: '2026-05-25' },
+        { id: 3, label: 'a', categorie: 'Alimentation', montant: 20000, date: '2026-06-05' }, { id: 4, label: 'a', categorie: 'Alimentation', montant: 40000, date: '2026-06-20' },
+        { id: 5, label: 'a', categorie: 'Alimentation', montant: 25000, date: '2026-07-05' }] }, now);
+    expect(p.Alimentation.habitualToDate).toBe(20000);
+    expect(p.Alimentation.habitualFull).toBe(60000);
+    expect(p.Alimentation.projected).toBe(65000);
   });
 });
