@@ -40,18 +40,9 @@ const GRP_COLORS = {
   'Resto':'#fbbf24',
 };
 
-function getCatColor(cat) {
-  for (const [grp, cats] of Object.entries(CATS_DEP_GROUPED)) {
-    if (cats.includes(cat)) return GRP_COLORS[grp];
-  }
-  return '#64748b';
-}
-function getGrpForCat(cat) {
-  for (const [grp, cats] of Object.entries(CATS_DEP_GROUPED)) {
-    if (cats.includes(cat)) return grp;
-  }
-  return 'Autre';
-}
+const _GRP_BY_CAT = (() => { const m = {}; for (const [g, cats] of Object.entries(CATS_DEP_GROUPED)) cats.forEach(c => { m[c] = g; }); return m; })();
+function getCatColor(cat) { const g = _GRP_BY_CAT[cat]; return g ? GRP_COLORS[g] : '#64748b'; }
+function getGrpForCat(cat) { return _GRP_BY_CAT[cat] || 'Autre'; }
 
 // ── Migration des anciennes catégories composées (ex: "Maison riz", "Aide mère Ndeye") ──
 // vers les catégories propres/plates utilisées par les filtres et les couleurs,
@@ -102,29 +93,32 @@ function isCurrentMonth(dateStr, now = new Date()) {
 // ── Période de 30 jours ancrée sur le dernier virement de salaire ────────────
 function getSalaryPeriod(bancaire, now = new Date()) {
   const today = new Date(now); today.setHours(0,0,0,0);
-  const salaryDates = (bancaire || [])
-    .filter(x => x.type === 'Salaire' && x.sens === 'credit')
-    .map(x => new Date(x.date+'T00:00:00'))
-    .sort((a,b) => b-a);
-
-  let start;
-  if (salaryDates.length === 0) {
-    // Pas de salaire enregistré → repli sur le mois calendaire en cours
-    start = new Date(today.getFullYear(), today.getMonth(), 1);
-  } else {
-    start = salaryDates.find(d => d <= today) || salaryDates[salaryDates.length-1];
+  const todayIso = _ymd(today);
+  // Salaire le plus récent ≤ aujourd'hui, sinon le plus ancien (comparaison de texte : aucun objet Date par opération)
+  let best = null, oldest = null;
+  for (const x of (bancaire || [])) {
+    if (x.type !== 'Salaire' || x.sens !== 'credit') continue;
+    const d = x.date;
+    if (d <= todayIso && (best === null || d > best)) best = d;
+    if (oldest === null || d < oldest) oldest = d;
   }
+  const chosen = best !== null ? best : oldest;
+  // Pas de salaire enregistré → repli sur le mois calendaire en cours
+  const start = chosen === null ? new Date(today.getFullYear(), today.getMonth(), 1) : new Date(chosen + 'T00:00:00');
   const end = new Date(start);
   end.setDate(end.getDate() + 29); // fenêtre de 30 jours (jour 0 à jour 29)
-  // Aucun nouveau salaire enregistré après 30 jours : le cycle reste ouvert
-  // jusqu'à aujourd'hui, pour que les saisies récentes restent visibles.
+  // Aucun nouveau salaire enregistré après 30 jours : le cycle reste ouvert jusqu'à aujourd'hui
   if (end < today) end.setTime(today.getTime());
-  return { start, end };
+  return { start, end, startIso: _ymd(start), endIso: _ymd(end) };
 }
 function isInSalaryPeriod(dateStr, bancaire, now = new Date()) {
-  const { start, end } = getSalaryPeriod(bancaire, now);
-  const d = new Date(dateStr+'T00:00:00');
-  return d >= start && d <= end;
+  const { startIso, endIso } = getSalaryPeriod(bancaire, now);
+  return dateStr >= startIso && dateStr <= endIso;
+}
+// À préférer dans les boucles : la période est calculée UNE fois, puis chaque test est une simple comparaison
+function makePeriodChecker(bancaire, now = new Date()) {
+  const { startIso, endIso } = getSalaryPeriod(bancaire, now);
+  return dateStr => dateStr >= startIso && dateStr <= endIso;
 }
 function fmtPeriodLabel(bancaire, now = new Date()) {
   const { start, end } = getSalaryPeriod(bancaire, now);
@@ -156,45 +150,23 @@ function isInPreviousSalaryPeriod(dateStr, bancaire, now = new Date()) {
 // Si Zod n'est disponible ni d'un côté ni de l'autre (ex: CDN bloqué hors-ligne),
 // on retombe sur une vérification plus permissive pour ne pas casser l'app.
 // ═══════════════════════════════════════════════════════════════════════════════
-const _z = (typeof module !== 'undefined' && module.exports)
-  ? (() => { try { return require('zod').z; } catch (e) { return null; } })()
-  : (typeof Zod !== 'undefined' ? Zod : null);
-
-let DepenseSchema = null, BancaireSchema = null, RevenuSchema = null, AppDataSchema = null;
-if (_z) {
-  const idType = _z.union([_z.string(), _z.number()]);
-
-  DepenseSchema = _z.object({
-    id: idType,
-    label: _z.string(),
-    montant: _z.number(),
-    date: _z.string(),
-    categorie: _z.string(),
-  }).passthrough();
-
-  BancaireSchema = _z.object({
-    id: idType,
-    type: _z.string(),
-    montant: _z.number(),
-    date: _z.string(),
-    sens: _z.enum(['credit', 'debit']),
-    agence: _z.string(),
-    note: _z.string().optional(),
-  }).passthrough();
-
-  RevenuSchema = _z.object({
-    id: idType,
-    label: _z.string(),
-    montant: _z.number(),
-    date: _z.string(),
-    categorie: _z.string(),
-  }).passthrough();
-
-  AppDataSchema = _z.object({
-    depenses: _z.array(DepenseSchema),
-    bancaire: _z.array(BancaireSchema),
-    revenus: _z.array(RevenuSchema).optional(),
-  }).passthrough();
+// Schémas construits À LA DEMANDE : l'app n'attend plus le chargement de Zod pour démarrer.
+// Tant que Zod n'est pas disponible, on retombe sur une vérification de forme (voir isValidDriveBackup).
+let _schemaCache = null;
+function _getSchemas() {
+  if (_schemaCache) return _schemaCache;
+  const z = (typeof module !== 'undefined' && module.exports)
+    ? (() => { try { return require('zod').z; } catch (e) { return null; } })()
+    : (typeof Zod !== 'undefined' ? Zod : null);
+  if (!z) return null;
+  const idType = z.union([z.string(), z.number()]);
+  const DepenseSchema = z.object({ id: idType, label: z.string(), montant: z.number(), date: z.string(), categorie: z.string() }).passthrough();
+  const BancaireSchema = z.object({ id: idType, type: z.string(), montant: z.number(), date: z.string(),
+    sens: z.enum(['credit', 'debit']), agence: z.string(), note: z.string().optional() }).passthrough();
+  const RevenuSchema = z.object({ id: idType, label: z.string(), montant: z.number(), date: z.string(), categorie: z.string() }).passthrough();
+  const AppDataSchema = z.object({ depenses: z.array(DepenseSchema), bancaire: z.array(BancaireSchema), revenus: z.array(RevenuSchema).optional() }).passthrough();
+  _schemaCache = { DepenseSchema, BancaireSchema, RevenuSchema, AppDataSchema };
+  return _schemaCache;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -212,7 +184,8 @@ function isTokenValid(token, expiry, now = Date.now()) {
 // n'a pas pu être chargé, on retombe sur une simple vérification de forme.
 function isValidDriveBackup(data) {
   if (!data || typeof data !== 'object') return false;
-  if (AppDataSchema) return AppDataSchema.safeParse(data).success;
+  const sc = _getSchemas();
+  if (sc) return sc.AppDataSchema.safeParse(data).success;
   return Array.isArray(data.bancaire);
 }
 
@@ -262,8 +235,12 @@ function _std(a) {
 }
 
 // « Brioche », « brioche 2 », « Salaire Mai 2026 » → clé de regroupement stable
+const _normLabelCache = new Map();
 function normalizeLabel(s) {
-  return String(s || '')
+  const raw = String(s || '');
+  const hit = _normLabelCache.get(raw);
+  if (hit !== undefined) return hit;
+  const out = raw
     .toLowerCase()
     .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
     .replace(/\b(janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre|janv|fev|avr|juil|sept|oct|nov|dec)\b/g, ' ')
@@ -271,22 +248,26 @@ function normalizeLabel(s) {
     .replace(/[^a-z\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+  if (_normLabelCache.size > 5000) _normLabelCache.clear();
+  _normLabelCache.set(raw, out);
+  return out;
 }
 
 // Blocs de 30 jours : [cycle courant, cycle -1, cycle -2, ...]
 function getPeriodBlocks(bancaire, count = 4, now = new Date()) {
   const cur = getSalaryPeriod(bancaire, now);
-  const blocks = [{ start: cur.start, end: cur.end, current: true }];
+  const blocks = [{ start: cur.start, end: cur.end, current: true, startIso: cur.startIso, endIso: cur.endIso }];
   let start = cur.start;
   for (let i = 1; i < count; i++) {
     const end = new Date(start); end.setDate(end.getDate() - 1);
     const s = new Date(end); s.setDate(s.getDate() - 29);
-    blocks.push({ start: s, end, current: false });
+    blocks.push({ start: s, end, current: false, startIso: _ymd(s), endIso: _ymd(end) });
     start = s;
   }
   return blocks;
 }
 function _inBlock(dateStr, b) {
+  if (b.startIso) return dateStr >= b.startIso && dateStr <= b.endIso;      // chemin rapide : comparaison de texte
   const d = new Date(dateStr + 'T00:00:00');
   return d >= b.start && d <= b.end;
 }
@@ -296,6 +277,7 @@ function _inBlock(dateStr, b) {
 // (tient compte des charges payées en début de cycle, contrairement à une extrapolation linéaire).
 // Sans historique : repli sur l'extrapolation linéaire du cycle en cours.
 function _dayIndex(dateStr, b) { return Math.round((new Date(dateStr + 'T00:00:00') - b.start) / DAY_MS); }
+function _utcDay(s) { return Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10)); }
 function getCategoryPace(data, now = new Date(), opts = {}) {
   const bancaire = (data && data.bancaire) || [], depenses = (data && data.depenses) || [];
   const today0 = new Date(now); today0.setHours(0, 0, 0, 0);
@@ -304,23 +286,37 @@ function getCategoryPace(data, now = new Date(), opts = {}) {
   const totalDays = Math.round((cur.end - cur.start) / DAY_MS) + 1;
   const daysElapsed = Math.min(Math.max(Math.round((today0 - cur.start) / DAY_MS) + 1, 1), totalDays);
   const elapsedFrac = daysElapsed / totalDays;
-  const prev = opts.cycleOnly ? [] : blocks.slice(1).filter(b => depenses.some(d => _inBlock(d.date, b)));
   const win = Math.min(daysElapsed, 30);
 
-  const sum = (cat, b, days) => depenses
-    .filter(d => getGrpForCat(d.categorie) === cat && _inBlock(d.date, b) && (days == null || _dayIndex(d.date, b) < days))
-    .reduce((t, d) => t + d.montant, 0);
+  const prevAll = opts.cycleOnly ? [] : blocks.slice(1);
+  const startUtc = prevAll.map(b => Date.UTC(b.start.getFullYear(), b.start.getMonth(), b.start.getDate()));
+  const curSum = {}, full = prevAll.map(() => ({})), toDate = prevAll.map(() => ({})), has = prevAll.map(() => false);
 
-  const cats = new Set();
-  depenses.forEach(d => { if (_inBlock(d.date, cur) || prev.some(b => _inBlock(d.date, b))) cats.add(getGrpForCat(d.categorie)); });
+  // Une seule passe : somme par catégorie pour le cycle courant et, pour chaque cycle précédent, total et « à ce stade »
+  for (const d of depenses) {
+    const ds = d.date, g = getGrpForCat(d.categorie);
+    if (ds >= cur.startIso && ds <= cur.endIso) curSum[g] = (curSum[g] || 0) + d.montant;
+    for (let i = 0; i < prevAll.length; i++) {
+      const b = prevAll[i];
+      if (ds >= b.startIso && ds <= b.endIso) {
+        has[i] = true;
+        full[i][g] = (full[i][g] || 0) + d.montant;
+        if (Math.round((_utcDay(ds) - startUtc[i]) / DAY_MS) < win) toDate[i][g] = (toDate[i][g] || 0) + d.montant;
+      }
+    }
+  }
+  const used = prevAll.map((_, i) => i).filter(i => has[i]);       // cycles précédents qui contiennent des dépenses
+  const cats = new Set(Object.keys(curSum));
+  used.forEach(i => Object.keys(full[i]).forEach(g => cats.add(g)));
+
   const out = {};
   cats.forEach(cat => {
-    const current = sum(cat, cur, null);
-    if (prev.length) {
-      const full = _mean(prev.map(b => sum(cat, b, null)));
-      const toDate = _mean(prev.map(b => sum(cat, b, win)));
-      out[cat] = { current, habitualToDate: toDate, habitualFull: full, projected: current + Math.max(0, full - toDate),
-                   nCycles: prev.length, learned: true, daysElapsed, totalDays };
+    const current = curSum[cat] || 0;
+    if (used.length) {
+      const f = _mean(used.map(i => full[i][cat] || 0));
+      const t = _mean(used.map(i => toDate[i][cat] || 0));
+      out[cat] = { current, habitualToDate: t, habitualFull: f, projected: current + Math.max(0, f - t),
+                   nCycles: used.length, learned: true, daysElapsed, totalDays };
     } else {
       out[cat] = { current, habitualToDate: null, habitualFull: null,
                    projected: (elapsedFrac >= 0.2 && elapsedFrac < 1) ? current / elapsedFrac : current,
@@ -1029,14 +1025,16 @@ function searchOperations(ops, query) {
   const tokens = _plain(query).split(/\s+/).filter(Boolean);
   if (!tokens.length) return ops;
   return (ops || []).filter(op => {
-    const y = String(op.date || '').slice(0, 4), m = parseInt(String(op.date || '').slice(5, 7), 10);
-    const nature = op.isDep ? 'depense' : (op.sens === 'credit' ? 'credit entree' : 'debit sortie');
-    const montant = String(Math.round(op.montant || 0));
-    const hay = _plain([
-      op.title, op.type, op.categorie, op.agence, op.note, nature, op.date,
-      MONTHS_LONG[m - 1] || '', y, montant, montant.replace(/\B(?=(\d{3})+(?!\d))/g, ' '),
-    ].join(' '));
-    return tokens.every(t => hay.includes(t));
+    if (op._hay === undefined) {             // mémorisé sur l'objet : les frappes suivantes ne recalculent rien
+      const y = String(op.date || '').slice(0, 4), m = parseInt(String(op.date || '').slice(5, 7), 10);
+      const nature = op.isDep ? 'depense' : (op.sens === 'credit' ? 'credit entree' : 'debit sortie');
+      const montant = String(Math.round(op.montant || 0));
+      op._hay = _plain([
+        op.title, op.type, op.categorie, op.agence, op.note, nature, op.date,
+        MONTHS_LONG[m - 1] || '', y, montant, montant.replace(/\B(?=(\d{3})+(?!\d))/g, ' '),
+      ].join(' '));
+    }
+    return tokens.every(t => op._hay.includes(t));
   });
 }
 
@@ -1107,6 +1105,6 @@ if (typeof module !== 'undefined' && module.exports) {
     isCashWithdrawal, getCashStatus, getCashSummary, CASH_TYPES,
     monthlyPayment, buildAmortization, loanStatus, getDebtSummary,
     isTokenValid, isValidDriveBackup, isDriveDataNewer, pickDriveFileId, classifyDriveError, nextRetryDelay, parseCsvLine, normalizeSens, normalizeDate, parseAmount, csvToRecords, searchOperations, filterExpenses, spendingStats, MONTHS_SHORT, MONTHS_LONG,
-    DepenseSchema, BancaireSchema, RevenuSchema, AppDataSchema,
+    getSchemas: _getSchemas, makePeriodChecker,
   };
 }
