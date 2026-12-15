@@ -4,7 +4,7 @@
 // Cache-first + Offline + Background Sync + Periodic Sync + Push + Widgets
 // ═══════════════════════════════════════════════════════════════════════════════
 
-const APP_VERSION   = '3.21.0';
+const APP_VERSION   = '3.22.0';
 const STATIC_CACHE  = `finance-static-v${APP_VERSION}`;
 const DATA_CACHE    = `finance-data-v${APP_VERSION}`;
 const SYNC_TAG      = 'sync-transactions';
@@ -13,7 +13,7 @@ const PERIODIC_TAG  = 'periodic-finance-check';
 const STATIC_ASSETS = [
   './',
   './index.html',
-  './assets/utils.js',
+  `./assets/utils.js?v=${APP_VERSION}`,   // versionné : index.html (même version) ne peut jamais récupérer un vieux utils.js en cache
   './manifest.json',
   './icons/icon.svg',
   './icons/icon-72.png',
@@ -33,8 +33,15 @@ self.addEventListener('install', event => {
     // Delete ALL old caches first
     caches.keys().then(keys => Promise.all(keys.map(k => caches.delete(k))))
       .then(() => caches.open(STATIC_CACHE))
-      .then(cache => cache.addAll(STATIC_ASSETS.map(u => new Request(u, { cache: 'no-store' })))
-        .catch(e => console.warn('[SW] Pre-cache partial fail:', e)))
+      .then(async cache => {
+        // Fichiers de l'app : tout ou rien (cohérence). Ressources externes (polices, Zod) : au mieux,
+        // sans jamais faire échouer l'installation si un CDN est injoignable.
+        const own = STATIC_ASSETS.filter(u => !/^https?:/i.test(u));
+        const external = STATIC_ASSETS.filter(u => /^https?:/i.test(u));
+        await cache.addAll(own.map(u => new Request(u, { cache: 'no-store' })))
+          .catch(e => console.warn('[SW] Pre-cache partial fail:', e));
+        await Promise.all(external.map(u => cache.add(new Request(u, { cache: 'no-store' })).catch(() => {})));
+      })
   );
 });
 
@@ -82,7 +89,7 @@ self.addEventListener('fetch', event => {
     || url.pathname.endsWith('.html')
     || url.pathname === '/' || url.pathname.endsWith('/');
   if (isHTML) {
-    event.respondWith(networkFirst(request));
+    event.respondWith(networkFirst(request, event));
     return;
   }
 
@@ -92,7 +99,7 @@ self.addEventListener('fetch', event => {
   // mise à jour (symptôme : une fonctionnalité qui "revient en arrière").
   const isOwnScript = url.origin === self.location.origin && url.pathname.endsWith('.js');
   if (isOwnScript) {
-    event.respondWith(networkFirst(request));
+    event.respondWith(networkFirst(request, event));
     return;
   }
 
@@ -107,15 +114,25 @@ self.addEventListener('fetch', event => {
 });
 
 // ─── CACHE STRATEGIES ─────────────────────────────────────────────────────────
-async function networkFirst(request) {
+// Réseau d'abord (fraîcheur) mais PLAFONNÉ : si le réseau met plus de NETWORK_TIMEOUT_MS à répondre et qu'une
+// copie existe en cache, on la sert sans attendre ; le téléchargement continue en arrière-plan et met le cache à jour.
+const NETWORK_TIMEOUT_MS = 2500;
+async function networkFirst(request, event) {
   const cache = await caches.open(STATIC_CACHE);
-  try {
-    const response = await fetch(request, { cache: 'no-store' });
+  const cached = await cache.match(request);
+  const network = fetch(request, { cache: 'no-store' }).then(response => {
     if (response.ok) cache.put(request, response.clone());
     return response;
+  });
+  if (!cached) {                                   // rien en cache : on attend le réseau (premier lancement)
+    try { return await network; } catch { return offlinePage(); }
+  }
+  if (event) event.waitUntil(network.catch(() => {}));      // le rafraîchissement du cache continue même après la réponse
+  try {
+    const response = await Promise.race([network, new Promise(resolve => setTimeout(() => resolve(null), NETWORK_TIMEOUT_MS))]);
+    return response || cached;                     // réseau trop lent → copie en cache
   } catch {
-    const cached = await cache.match(request);
-    return cached || offlinePage();
+    return cached;                                 // hors ligne → copie en cache
   }
 }
 

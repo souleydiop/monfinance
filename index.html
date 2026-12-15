@@ -45,7 +45,9 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Space+Mono:wght@400;700&display=swap" />
+  <!-- Polices : chargement asynchrone (media=print → all) : la page ne les attend plus pour s'afficher ; police système en attendant -->
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Space+Mono:wght@400;700&display=swap" media="print" onload="this.media='all'" />
+  <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Space+Mono:wght@400;700&display=swap" /></noscript>
 
   <style>
     /* ── Reset & Base ──────────────────────────────────────────────────────── */
@@ -527,8 +529,7 @@
   <div id="modal-container"></div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/zod@3.22.4/lib/index.umd.min.js"></script>
-<script src="./assets/utils.js"></script>
+<script src="./assets/utils.js?v=3.22.0"></script>
 <script>
 // ═══════════════════════════════════════════════════════════════════════════════
 // DATA & CONSTANTS
@@ -601,6 +602,44 @@ const noXfer = arr => arr.filter(x => !(typeof isTransfer === 'function' && isTr
 let catAutoLocked = false, bankTypeLocked = false;
 let opsSearch = '';
 let expAnalysis = { cat: '', text: '', year: null, mode: 'month' };
+// ── Zod : chargé à la demande (restauration Drive) et préchargé au repos ; ne bloque jamais le démarrage ──
+const ZOD_URL = 'https://cdn.jsdelivr.net/npm/zod@3.22.4/lib/index.umd.min.js';
+let _zodPromise = null;
+function ensureZod() {
+  if (typeof Zod !== 'undefined') return Promise.resolve(true);
+  if (_zodPromise) return _zodPromise;
+  _zodPromise = new Promise(resolve => {
+    const s = document.createElement('script');
+    s.src = ZOD_URL; s.async = true;
+    const done = ok => { clearTimeout(t); if (!ok) _zodPromise = null; resolve(ok); };   // échec : on pourra réessayer
+    const t = setTimeout(() => done(false), 4000);
+    s.onload = () => done(true); s.onerror = () => done(false);
+    document.head.appendChild(s);
+  });
+  return _zodPromise;
+}
+(window.requestIdleCallback || (f => setTimeout(f, 2500)))(() => ensureZod());
+
+// ── Compteur de version des données + mémoïsation des calculs lourds (analyse, budgets, période) ──
+let dataVersion = 0, renderTick = 0;
+const _memo = {};
+function memoized(tag, compute) {
+  const key = dataVersion + '|' + appData.bancaire.length + '|' + appData.depenses.length + '|' + new Date().toDateString();
+  const m = _memo[tag];
+  if (m && m.key === key) return m.value;
+  const value = compute();
+  _memo[tag] = { key, value };
+  return value;
+}
+const analysisLocal = () => memoized('analysis', () => analyzeSpending(appData));
+const budgetsLocal  = () => memoized('budgets',  () => evaluateBudgets(appData));
+// Période de salaire : calculée UNE fois par rendu, puis chaque test est une simple comparaison de texte
+let _pc = null, _pcKey = '';
+function inPeriod(dateStr) {
+  const key = dataVersion + '|' + renderTick + '|' + appData.bancaire.length;
+  if (key !== _pcKey) { _pc = makePeriodChecker(appData.bancaire); _pcKey = key; }
+  return _pc(dateStr);
+}
 let insightsExpanded = false; // carte Analyse intelligente : afficher toutes les pistes
 let modalSaveTarget = 'real'; // 'real' | 'favori' — cible d'enregistrement du formulaire bancaire/dépense
 
@@ -611,9 +650,6 @@ function loadData() {
     data = saved ? JSON.parse(saved) : JSON.parse(JSON.stringify(DEFAULT_DATA));
   } catch { data = JSON.parse(JSON.stringify(DEFAULT_DATA)); }
   return ensureDataShape(data);
-}
-function saveData() {
-  localStorage.setItem('mf_data', JSON.stringify(appData));
 }
 // Compatibilité : garantit la présence des champs ajoutés après coup (anciennes sauvegardes, Drive…)
 function ensureDataShape(data) {
@@ -735,6 +771,7 @@ function updateHeaderSolde() {
 // RENDER
 // ═══════════════════════════════════════════════════════════════════════════════
 function render() {
+  renderTick++;
   const c = document.getElementById('content');
   c.innerHTML = '';
   c.className = '';
@@ -755,8 +792,8 @@ function render() {
 
 // ─── DASHBOARD INTELLIGENT ────────────────────────────────────────────────────
 function renderDashboard(c) {
-  const bancaireMonth = appData.bancaire.filter(x=>isInSalaryPeriod(x.date, appData.bancaire));
-  const depensesMonth = appData.depenses.filter(x=>isInSalaryPeriod(x.date, appData.bancaire));
+  const bancaireMonth = appData.bancaire.filter(x=>inPeriod(x.date));
+  const depensesMonth = appData.depenses.filter(x=>inPeriod(x.date));
   const credits = noXfer(bancaireMonth).filter(x=>x.sens==='credit').reduce((s,x)=>s+x.montant,0);
   const debits  = noXfer(bancaireMonth).filter(x=>x.sens==='debit').reduce((s,x)=>s+x.montant,0);
   const solde   = credits - debits;
@@ -857,7 +894,7 @@ function renderDashboard(c) {
   if (typeof evaluateBudgets === 'function') {
     const BUD_ALERT = { over:{c:'#f87171',i:'🚨'}, warn:{c:'#fb923c',i:'⚠️'}, pace:{c:'#facc15',i:'⏱️'}, under:{c:'#a78bfa',i:'📉'} };
     try {
-      evaluateBudgets(appData).filter(b => BUD_ALERT[b.status]).reverse().forEach(b =>
+      budgetsLocal().filter(b => BUD_ALERT[b.status]).reverse().forEach(b =>
         alerts.unshift({ color: BUD_ALERT[b.status].c, icon: BUD_ALERT[b.status].i, msg: `Budget ${esc(b.cat)} : ${esc(b.message)}` }));
     } catch (err) { console.warn('[Budgets]', err); }
   }
@@ -1005,8 +1042,8 @@ function getCycleSuggestions() {
   // réapparaît pas ce cycle-ci, mais reviendra au cycle suivant.
   const periodTag = getSalaryPeriod(appData.bancaire).start.toISOString().slice(0,10);
 
-  const curBank = appData.bancaire.filter(x => isInSalaryPeriod(x.date, appData.bancaire));
-  const curDep  = appData.depenses.filter(x => isInSalaryPeriod(x.date, appData.bancaire));
+  const curBank = appData.bancaire.filter(x => inPeriod(x.date));
+  const curDep  = appData.depenses.filter(x => inPeriod(x.date));
   const favBank = (appData.favoris && appData.favoris.bancaire) || [];
   const favDep  = (appData.favoris && appData.favoris.depenses) || [];
 
@@ -1088,13 +1125,13 @@ function renderOperations(c) {
     categorie: x.categorie,
     montant: x.montant, sens: 'debit', isDep: true,
   }));
-  const all = [...bankOps, ...depOps].sort((a,b) => new Date(b.date) - new Date(a.date));
+  const all = [...bankOps, ...depOps].sort((a,b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
 
   // Filtre mois / année
-  const yearsAvailable = [...new Set(all.map(x => new Date(x.date+'T00:00:00').getFullYear()))].sort((a,b)=>b-a);
+  const yearsAvailable = [...new Set(all.map(x => +x.date.slice(0, 4)))].sort((a,b)=>b-a);
   let periodOps = all;
-  if (activeFilterOpsMonth !== 'Tous') periodOps = periodOps.filter(x => new Date(x.date+'T00:00:00').getMonth() === activeFilterOpsMonth);
-  if (activeFilterOpsYear !== 'Tous') periodOps = periodOps.filter(x => new Date(x.date+'T00:00:00').getFullYear() === activeFilterOpsYear);
+  if (activeFilterOpsMonth !== 'Tous') periodOps = periodOps.filter(x => (+x.date.slice(5, 7) - 1) === activeFilterOpsMonth);
+  if (activeFilterOpsYear !== 'Tous') periodOps = periodOps.filter(x => +x.date.slice(0, 4) === activeFilterOpsYear);
 
   const moisNames = ['Janvier','Février','Mars','Avril','Mai','Juin','Juillet','Août','Septembre','Octobre','Novembre','Décembre'];
   const selStyle = 'margin-bottom:0;padding:5px 7px;font-size:11px;width:auto;flex-shrink:0';
@@ -1155,6 +1192,7 @@ function renderOperations(c) {
   // La liste est repeinte seule à chaque frappe : le champ garde le focus
   const listBox = el('div');
   c.appendChild(listBox);
+  let opsLimit = 60;                         // pagination : 60 lignes, puis « Afficher plus »
   const paintOps = () => {
     const shown = searchOperations(filtered, opsSearch);
     listBox.innerHTML = '';
@@ -1170,7 +1208,7 @@ function renderOperations(c) {
       }
       listBox.appendChild(bar);
     }
-    shown.forEach(item => {
+    shown.slice(0, opsLimit).forEach(item => {
       const isC = !item.isDep && item.sens === 'credit';
       const col = item.isDep ? '#fb923c' : (isC ? '#22d3ee' : '#f472b6');
       const row = el('div',{className:'item-row',style:`background:${col}0a;border:1px solid ${col}22`});
@@ -1188,15 +1226,21 @@ function renderOperations(c) {
         </div>`;
       listBox.appendChild(row);
     });
+    if (shown.length > opsLimit) {
+      const more = el('button',{style:'width:100%;padding:11px;border-radius:12px;background:rgba(255,255,255,.05);border:1px solid var(--border);color:var(--text2);font-size:12px;font-weight:600;margin:4px 0 12px'});
+      more.textContent = `Afficher plus (${shown.length - opsLimit} restantes)`;
+      more.onclick = () => { opsLimit += 60; paintOps(); };
+      listBox.appendChild(more);
+    }
     if (!shown.length) listBox.appendChild(emptyState(opsSearch.trim() ? 'Aucun résultat pour cette recherche' : 'Aucune opération'));
   };
-  searchInput.oninput = e => { opsSearch = e.target.value; paintOps(); };
+  searchInput.oninput = e => { opsSearch = e.target.value; opsLimit = 60; paintOps(); };
   paintOps();
 }
 
 // ─── DÉPENSES ─────────────────────────────────────────────────────────────────
 function renderDepenses(c) {
-  const all = appData.depenses.filter(x=>isInSalaryPeriod(x.date, appData.bancaire));
+  const all = appData.depenses.filter(x=>inPeriod(x.date));
   const total = all.reduce((s,x)=>s+x.montant,0);
 
   const header = el('div',{className:'page-header'});
@@ -1259,7 +1303,7 @@ function renderDepenses(c) {
 
 // ─── BANCAIRE — Journal avec solde cumulé ────────────────────────────────────
 function renderBancaire(c) {
-  const monthAll = appData.bancaire.filter(x=>isInSalaryPeriod(x.date, appData.bancaire));
+  const monthAll = appData.bancaire.filter(x=>inPeriod(x.date));
   const credits = noXfer(monthAll).filter(x=>x.sens==='credit').reduce((s,x)=>s+x.montant,0);
   const debits = noXfer(monthAll).filter(x=>x.sens==='debit').reduce((s,x)=>s+x.montant,0);
   const solde = credits - debits;
@@ -1306,7 +1350,7 @@ function renderBancaire(c) {
   // Calcul solde cumulé — sur TOUT l'historique (chronologique ASC), pas
   // seulement la période affichée, pour refléter le vrai solde bancaire actuel
   // à chaque opération.
-  const sorted_asc_all = [...appData.bancaire].sort((a,b)=>new Date(a.date)-new Date(b.date) || (a.id > b.id ? 1 : -1));
+  const sorted_asc_all = [...appData.bancaire].sort((a,b)=>(a.date < b.date ? -1 : a.date > b.date ? 1 : 0) || (a.id > b.id ? 1 : -1));
   let running = 0;
   const balanceById = new Map();
   sorted_asc_all.forEach(item => {
@@ -1315,7 +1359,13 @@ function renderBancaire(c) {
   });
   const withBalance = filtered.map(item => ({ ...item, _balance: balanceById.get(item.id) }));
   // Affichage DESC (plus récent en haut)
-  [...withBalance].sort((a,b)=>new Date(b.date)-new Date(a.date)).forEach(item => {
+  const sortedRows = [...withBalance].sort((a,b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  const bankBox = el('div');
+  c.appendChild(bankBox);
+  let bankLimit = 60;                         // pagination : 60 lignes, puis « Afficher plus »
+  const paintBank = () => {
+  bankBox.innerHTML = '';
+  sortedRows.slice(0, bankLimit).forEach(item => {
     const isC = item.sens === 'credit';
     const col = BANK_COLORS[item.type]||'#94a3b8';
     const balPos = item._balance >= 0;
@@ -1341,8 +1391,16 @@ function renderBancaire(c) {
           <button class="item-del" data-section="bancaire" data-id="${item.id}" onclick="deleteItem(this.dataset.section,this.dataset.id)">🗑</button>
         </div>
       </div>`;
-    c.appendChild(row);
+    bankBox.appendChild(row);
   });
+  if (sortedRows.length > bankLimit) {
+    const more = el('button',{style:'width:100%;padding:11px;border-radius:12px;background:rgba(255,255,255,.05);border:1px solid var(--border);color:var(--text2);font-size:12px;font-weight:600;margin:4px 0 12px'});
+    more.textContent = `Afficher plus (${sortedRows.length - bankLimit} restantes)`;
+    more.onclick = () => { bankLimit += 60; paintBank(); };
+    bankBox.appendChild(more);
+  }
+  };
+  paintBank();
   if (filtered.length === 0) c.appendChild(emptyState('Aucune opération'));
 }
 
@@ -2712,7 +2770,7 @@ const BUD_LABELS = { over:'Dépassé', warn:'Seuil atteint', pace:'Rythme élev�
 function renderBudgetsCard(c) {
   if (typeof evaluateBudgets !== 'function') return; // utils.js périmé : on n'affiche rien
   let list = [];
-  try { list = evaluateBudgets(appData); } catch (err) { console.warn('[Budgets]', err); return; }
+  try { list = budgetsLocal(); } catch (err) { console.warn('[Budgets]', err); return; }
 
   const card = el('div',{className:'card'});
   const head = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
@@ -2784,7 +2842,7 @@ function suggestBudgets() {
   if (typeof analyzeSpending !== 'function') { showToast('⚠️ Mise à jour requise (assets/utils.js)'); return; }
   const cats = Object.keys(CATS_DEP_GROUPED);
   let filled = 0;
-  analyzeSpending(appData).categories.forEach(cc => {
+  analysisLocal().categories.forEach(cc => {
     const i = cats.indexOf(cc.cat);
     const input = i >= 0 ? document.getElementById('bud-max-' + i) : null;
     if (input && !input.value && cc.baseline > 0) { input.value = Math.ceil(cc.baseline * 1.05 / 1000) * 1000; filled++; }
@@ -2983,7 +3041,7 @@ function renderInsights(c) {
   // Garde-fou : si assets/utils.js est périmé (déploiement partiel), on n'affiche rien
   if (typeof analyzeSpending !== 'function') return;
   let res;
-  try { res = analyzeSpending(appData); }
+  try { res = analysisLocal(); }
   catch (err) { console.warn('[Analyse]', err); return; }
 
   const card = el('div',{className:'card'});
@@ -3053,7 +3111,7 @@ function renderInsights(c) {
 function renderInsightsTeaser(c) {
   if (typeof analyzeSpending !== 'function') return;
   let res;
-  try { res = analyzeSpending(appData); } catch { return; }
+  try { res = analysisLocal(); } catch { return; }
   if (!res.enough || res.potentialSaving < MIN_SAVING) return;
   const top = res.insights.find(i => i.counted);
   const card = el('div',{className:'card',style:'cursor:pointer;border-color:rgba(74,222,128,.25)'});
@@ -3438,6 +3496,7 @@ async function saveToDrive() {
     }
 
     driveRetryAttempt = 0; clearTimeout(driveRetryTimer);
+    localStorage.removeItem('mf_drive_dirty'); localStorage.setItem('mf_drive_synced', '1');
     lastSyncTime = new Date();
     const timeStr = lastSyncTime.toLocaleTimeString('fr-FR', {hour:'2-digit',minute:'2-digit'});
     updateDriveStatus('connected', `Sync ${timeStr} ✓`);
@@ -3480,6 +3539,7 @@ async function loadFromDrive(retried = false) {
     );
     const driveData = await res.json();
 
+    await ensureZod();
     if (isValidDriveBackup(driveData)) {
       // Merge: use Drive data if more recent
       if (isDriveDataNewer(driveData.savedAt, localStorage.getItem('mf_last_save'))) {
@@ -3554,6 +3614,7 @@ async function confirmRestoreFromDrive() {
       { headers: { Authorization: `Bearer ${driveAccessToken}` } }
     );
     const driveData = await res.json();
+    await ensureZod();
     if (isValidDriveBackup(driveData)) {
       appData = ensureFavoris(driveData);
       delete appData.savedAt;
@@ -3574,20 +3635,22 @@ async function confirmRestoreFromDrive() {
 // ── Auto sync every 24h ───────────────────────────────────────────────────────
 function startAutoSync() {
   if (driveSyncTimer) clearInterval(driveSyncTimer);
-  // Sync immediately
-  saveToDrive();
-  // Then every 24h
+  // Au lancement : on n'envoie que s'il y a des modifications non synchronisées (ou jamais synchronisé)
+  // — avant, tout l'historique était renvoyé à chaque ouverture de l'app, même sans changement
+  if (localStorage.getItem('mf_drive_dirty') === '1' || !localStorage.getItem('mf_drive_synced')) saveToDrive();
+  // Puis une sauvegarde de sécurité toutes les 24 h
   driveSyncTimer = setInterval(() => {
     saveToDrive();
   }, 24 * 60 * 60 * 1000);
 }
 
 // ── Save timestamp on every saveData ─────────────────────────────────────────
-const _origSaveData = saveData;
 // Patch saveData to also trigger Drive sync
 function saveData() {
+  dataVersion++;                                   // invalide les calculs mémoïsés (analyse, budgets, période)
   localStorage.setItem('mf_data', JSON.stringify(appData));
   localStorage.setItem('mf_last_save', new Date().toISOString());
+  localStorage.setItem('mf_drive_dirty', '1');     // modifications pas encore envoyées sur Drive
   // Debounce Drive sync (wait 3s after last change)
   if (driveAccessToken) {
     clearTimeout(window._driveSaveTimer);
